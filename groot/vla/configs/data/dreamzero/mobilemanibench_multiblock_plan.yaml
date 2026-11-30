@@ -34,13 +34,13 @@ prior:
   time_offsets: [4, 16, 32, 48]
   predict_base: true
   predict_eef: true
-  eef_frame: future_base
+  eef_frame: future_base  # future_base, current_eef_delta
 
 sampling:
   # Keep task balancing opt-in until the first phase-index QA is reviewed.
-  task_balanced: false
-  phase_balanced_ratio: 0.7
-  natural_ratio: 0.3
+  task_balanced: true
+  phase_balanced_ratio: 0.8
+  natural_ratio: 0.2
   balance_block_slots: true
   balance_waypoint_horizons: true
   window_stride:

@@ -16,6 +16,7 @@ MOBILEMANIBENCH_DATA_ROOT=${MOBILEMANIBENCH_DATA_ROOT:-"$DEFAULT_DATA_ROOT"}
 PLAN_CONFIG="$REPO_ROOT/groot/vla/configs/data/dreamzero/mobilemanibench_multiblock_plan.yaml"
 OUTPUT_DIR=${OUTPUT_DIR:-"$REPO_ROOT/work_dirs/mobilemanibench_g1_5tasks_wan22_5b_multiblock_wamv2_1p6s"}
 ACTION_HEAD_CONFIG=${ACTION_HEAD_CONFIG:-mobile_plan_multiblock_clean_prior_physical_consistency_wan22}
+INIT_CHECKPOINT=${INIT_CHECKPOINT:-}
 NUM_ACTION_PER_BLOCK=${NUM_ACTION_PER_BLOCK:-}
 NUM_GPUS=${NUM_GPUS:-4}
 PER_DEVICE_BATCH_SIZE=${PER_DEVICE_BATCH_SIZE:-32}
@@ -39,6 +40,22 @@ export WANDB_MODE
 if [ ! -x "$TORCHRUN_BIN" ]; then
   echo "ERROR: torchrun is missing: $TORCHRUN_BIN" >&2
   exit 1
+fi
+
+INIT_CHECKPOINT_OVERRIDE=()
+INIT_CHECKPOINT_DISPLAY="none"
+if [ -n "${INIT_CHECKPOINT//[[:space:]]/}" ]; then
+  if [ ! -d "$INIT_CHECKPOINT" ]; then
+    echo "ERROR: INIT_CHECKPOINT must be a checkpoint directory: $INIT_CHECKPOINT" >&2
+    exit 1
+  fi
+  if [ ! -f "$INIT_CHECKPOINT/model.safetensors" ] && \
+     [ ! -f "$INIT_CHECKPOINT/model.safetensors.index.json" ]; then
+    echo "ERROR: model.safetensors or model.safetensors.index.json is missing from INIT_CHECKPOINT: $INIT_CHECKPOINT" >&2
+    exit 1
+  fi
+  INIT_CHECKPOINT_OVERRIDE=("pretrained_model_path=$INIT_CHECKPOINT")
+  INIT_CHECKPOINT_DISPLAY="$INIT_CHECKPOINT"
 fi
 for required_file in \
   "$MOBILEMANIBENCH_DATA_ROOT/meta/info.json" \
@@ -167,6 +184,7 @@ echo "MobileManiBench multiblock WAM configuration:"
 echo "  branch=$(git branch --show-current)"
 echo "  data_root=$MOBILEMANIBENCH_DATA_ROOT"
 echo "  output_dir=$OUTPUT_DIR"
+echo "  weight_init=$INIT_CHECKPOINT_DISPLAY"
 echo "  plan_stats=$PLAN_STATS_PATH"
 echo "  action_head=$ACTION_HEAD_CONFIG"
 echo "  plan_blocks=$NUM_PLAN_BLOCKS"
@@ -237,4 +255,5 @@ fi
   vae_pretrained_path="$WAN22_CKPT_DIR/Wan2.2_VAE.pth" \
   tokenizer_path="$TOKENIZER_DIR" \
   pretrained_model_path=null \
+  "${INIT_CHECKPOINT_OVERRIDE[@]}" \
   "$@"
