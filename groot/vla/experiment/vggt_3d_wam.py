@@ -134,6 +134,15 @@ class VGGTTrainer(Trainer):
         self.backbone_learning_rate = float(
             kwargs.pop("backbone_learning_rate")
         )
+        self.rgb_path_learning_rate = float(
+            kwargs.pop("rgb_path_learning_rate")
+        )
+        self.metric_decoder_learning_rate = float(
+            kwargs.pop("metric_decoder_learning_rate")
+        )
+        self.pointmap_decoder_learning_rate = float(
+            kwargs.pop("pointmap_decoder_learning_rate")
+        )
         super().__init__(*args, **kwargs)
         self.loss_windows: dict[str, list[float]] = {}
         self.eval_diagnostic_sums: dict[str, float] = {}
@@ -183,7 +192,20 @@ class VGGTTrainer(Trainer):
             ("backbone", False): [],
             ("heads", True): [],
             ("heads", False): [],
+            ("rgb_path", True): [],
+            ("rgb_path", False): [],
+            ("metric_decoder", True): [],
+            ("metric_decoder", False): [],
+            ("pointmap_decoder", True): [],
+            ("pointmap_decoder", False): [],
         }
+        train_geometry_decoders = bool(
+            getattr(
+                model.config,
+                "decoder_only_train_geometry_decoders",
+                False,
+            )
+        )
         for name, parameter in model.named_parameters():
             if not parameter.requires_grad:
                 continue
@@ -194,12 +216,23 @@ class VGGTTrainer(Trainer):
                     "backbone.global_tap_projections.",
                 )
             )
-            family = (
-                "backbone"
-                if normalized_name.startswith("backbone.")
+            if normalized_name.startswith("video_encoder.rgb_encoder."):
+                family = "rgb_path"
+            elif train_geometry_decoders and normalized_name.startswith(
+                "metric_decoder."
+            ):
+                family = "metric_decoder"
+            elif train_geometry_decoders and normalized_name.startswith(
+                "pointmap_decoder."
+            ):
+                family = "pointmap_decoder"
+            elif (
+                normalized_name.startswith("backbone.")
                 and not new_tap_projection
-                else "heads"
-            )
+            ):
+                family = "backbone"
+            else:
+                family = "heads"
             groups[(family, name in decay_parameters)].append(parameter)
 
         optimizer_groups = []
@@ -212,6 +245,12 @@ class VGGTTrainer(Trainer):
                     "lr": (
                         self.backbone_learning_rate
                         if family == "backbone"
+                        else self.rgb_path_learning_rate
+                        if family == "rgb_path"
+                        else self.metric_decoder_learning_rate
+                        if family == "metric_decoder"
+                        else self.pointmap_decoder_learning_rate
+                        if family == "pointmap_decoder"
                         else self.args.learning_rate
                     ),
                     "weight_decay": (
@@ -331,6 +370,26 @@ class VGGTTrainer(Trainer):
             sample_index = self._val_visualizations_saved
 
         try:
+            if (
+                "predicted_pointmap_b0" not in outputs
+                and bool(
+                    getattr(
+                        self.accelerator.unwrap_model(self.model_wrapped).config,
+                        "decoder_only_diagnostic",
+                        False,
+                    )
+                )
+            ):
+                unwrapped_model = self.accelerator.unwrap_model(
+                    self.model_wrapped
+                )
+                with self.compute_loss_context_manager():
+                    geometry_outputs = (
+                        unwrapped_model.pointmap_outputs_for_visualization(
+                            inputs
+                        )
+                    )
+                outputs = {**outputs, **geometry_outputs}
             save_vggt_visualization(
                 inputs,
                 outputs,
@@ -515,6 +574,77 @@ def main(cfg: DictConfig) -> None:
                 "VGGT matching-only skipped shape mismatches: "
                 f"{initialization['mismatched_shapes']}"
             )
+    if bool(model.config.decoder_only_diagnostic):
+        if checkpoint is None and initialization is None:
+            raise ValueError(
+                "decoder-only diagnostic requires init_checkpoint or a "
+                "complete diagnostic checkpoint in output_dir"
+            )
+        decoder_summary = model.configure_decoder_only_diagnostic()
+        trainable_names = [
+            name
+            for name, parameter in model.named_parameters()
+            if parameter.requires_grad
+        ]
+        train_rgb_path = bool(
+            getattr(model.config, "decoder_only_train_rgb_path", False)
+        )
+        train_geometry_decoders = bool(
+            getattr(
+                model.config,
+                "decoder_only_train_geometry_decoders",
+                False,
+            )
+        )
+        allowed_prefixes = ["video_decoder."]
+        if train_rgb_path:
+            allowed_prefixes.append("video_encoder.rgb_encoder.")
+        if train_geometry_decoders:
+            allowed_prefixes.extend(
+                ("metric_decoder.", "pointmap_decoder.")
+            )
+        unexpected = [
+            name
+            for name in trainable_names
+            if not name.startswith(tuple(allowed_prefixes))
+        ]
+        if unexpected:
+            raise RuntimeError(
+                "Decoder diagnostic left unexpected parameters "
+                f"trainable: {unexpected}"
+            )
+        print(
+            "VGGT decoder diagnostic: "
+            f"{len(trainable_names)} tensors / "
+            f"{decoder_summary['trainable_parameters']:,} parameters "
+            "trainable; "
+            f"rgb_path_trainable={train_rgb_path}; "
+            f"geometry_decoders_trainable={train_geometry_decoders}; "
+            "posterior sampling is configurable"
+        )
+        with (output_dir / "decoder_only_diagnostic.json").open(
+            "w", encoding="utf-8"
+        ) as handle:
+            json.dump(
+                {
+                    **decoder_summary,
+                    "train_rgb_path": train_rgb_path,
+                    "train_geometry_decoders": train_geometry_decoders,
+                    "rgb_path_learning_rate": float(cfg.rgb_path_learning_rate),
+                    "metric_decoder_learning_rate": float(
+                        cfg.metric_decoder_learning_rate
+                    ),
+                    "pointmap_decoder_learning_rate": float(
+                        cfg.pointmap_decoder_learning_rate
+                    ),
+                    "sample_posterior": bool(
+                        model.config.decoder_only_sample_posterior
+                    ),
+                    "trainable_parameter_names": trainable_names,
+                },
+                handle,
+                indent=2,
+            )
     train_dataset = instantiate(cfg.train_dataset)
     eval_dataset = instantiate(cfg.val_dataset) if cfg.do_eval else None
     if eval_dataset is not None and int(cfg.max_eval_samples) > 0:
@@ -538,6 +668,9 @@ def main(cfg: DictConfig) -> None:
         eval_dataset=eval_dataset,
         data_collator=data_collator,
         backbone_learning_rate=cfg.backbone_learning_rate,
+        rgb_path_learning_rate=cfg.rgb_path_learning_rate,
+        metric_decoder_learning_rate=cfg.metric_decoder_learning_rate,
+        pointmap_decoder_learning_rate=cfg.pointmap_decoder_learning_rate,
         visualization_config=OmegaConf.to_container(
             cfg.visualization, resolve=True
         ),
@@ -548,6 +681,18 @@ def main(cfg: DictConfig) -> None:
 
     if checkpoint is not None:
         allow_trusted_numpy_rng_state_types()
+
+    if (
+        bool(getattr(model.config, "decoder_only_diagnostic", False))
+        and checkpoint is None
+        and eval_dataset is not None
+    ):
+        print(
+            "Running decoder diagnostic step-0 validation before "
+            "optimization..."
+        )
+        trainer.evaluate(metric_key_prefix="eval_initial")
+
     trainer.train(resume_from_checkpoint=checkpoint)
     trainer.save_model(str(output_dir))
     trainer.save_state()

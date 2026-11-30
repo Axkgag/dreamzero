@@ -23,6 +23,7 @@ DEFAULT_EVAL_STEPS=5000
 DEFAULT_PER_DEVICE_BATCH_SIZE=1
 DEFAULT_HEAD_LEARNING_RATE=2e-5
 DEFAULT_BACKBONE_LEARNING_RATE=5e-6
+DEFAULT_RGB_PATH_LEARNING_RATE=1e-6
 DEFAULT_WARMUP_RATIO=0.01
 DEFAULT_MIN_LR_RATE=0.5
 DEFAULT_MAX_EVAL_SAMPLES=256
@@ -39,6 +40,7 @@ SAVE_STEPS=${SAVE_STEPS:-"$DEFAULT_SAVE_STEPS"}
 EVAL_STEPS=${EVAL_STEPS:-"$DEFAULT_EVAL_STEPS"}
 HEAD_LEARNING_RATE=${HEAD_LEARNING_RATE:-"$DEFAULT_HEAD_LEARNING_RATE"}
 BACKBONE_LEARNING_RATE=${BACKBONE_LEARNING_RATE:-"$DEFAULT_BACKBONE_LEARNING_RATE"}
+RGB_PATH_LEARNING_RATE=${RGB_PATH_LEARNING_RATE:-"$DEFAULT_RGB_PATH_LEARNING_RATE"}
 WARMUP_RATIO=${WARMUP_RATIO:-"$DEFAULT_WARMUP_RATIO"}
 MIN_LR_RATE=${MIN_LR_RATE:-"$DEFAULT_MIN_LR_RATE"}
 MAX_EVAL_SAMPLES=${MAX_EVAL_SAMPLES:-"$DEFAULT_MAX_EVAL_SAMPLES"}
@@ -121,6 +123,7 @@ echo "  per_device_batch_size=$PER_DEVICE_BATCH_SIZE"
 echo "  max_steps=$MAX_STEPS"
 echo "  head_learning_rate=$HEAD_LEARNING_RATE"
 echo "  backbone_lora_learning_rate=$BACKBONE_LEARNING_RATE"
+echo "  rgb_path_learning_rate=$RGB_PATH_LEARNING_RATE"
 echo "  scheduler=cosine_with_min_lr (warmup_ratio=$WARMUP_RATIO, min_lr_rate=$MIN_LR_RATE)"
 echo "  eval_every=$EVAL_STEPS steps, max_eval_samples=$MAX_EVAL_SAMPLES"
 
@@ -146,10 +149,12 @@ fi
   eval_steps="$EVAL_STEPS" \
   learning_rate="$HEAD_LEARNING_RATE" \
   backbone_learning_rate="$BACKBONE_LEARNING_RATE" \
+  rgb_path_learning_rate="$RGB_PATH_LEARNING_RATE" \
   warmup_ratio="$WARMUP_RATIO" \
   max_eval_samples="$MAX_EVAL_SAMPLES" \
   per_device_train_batch_size="$PER_DEVICE_BATCH_SIZE" \
   gradient_accumulation_steps="$GRADIENT_ACCUMULATION_STEPS" \
   report_to="$REPORT_TO" \
   training_args.lr_scheduler_type=cosine_with_min_lr \
-  ++training_args.lr_scheduler_kwargs.min_lr_rate="$MIN_LR_RATE"
+  ++training_args.lr_scheduler_kwargs.min_lr_rate="$MIN_LR_RATE" \
+  "$@"

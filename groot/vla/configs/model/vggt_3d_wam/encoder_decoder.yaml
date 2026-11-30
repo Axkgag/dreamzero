@@ -48,6 +48,13 @@ model:
     video_rgb_path_enabled: true
     video_decoder_dim: 256
     video_decoder_latent_residual_blocks: 3
+    # Diagnostic mode is enabled only by the dedicated training script. It
+    # loads the full checkpoint first, then freezes everything except decoder
+    # and, when requested, the lightweight RGB path.
+    decoder_only_diagnostic: false
+    decoder_only_train_rgb_path: false
+    decoder_only_train_geometry_decoders: false
+    decoder_only_sample_posterior: false
     temporal_codec_num_downsample_stages: 2
     temporal_decoder_num_upsample_stages: 2
     temporal_codec_use_layer_cache: true

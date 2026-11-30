@@ -44,6 +44,10 @@ class VGGT3DWAMConfig(PretrainedConfig):
         video_rgb_path_enabled: bool = True,
         video_decoder_dim: int = 128,
         video_decoder_latent_residual_blocks: int = 0,
+        decoder_only_diagnostic: bool = False,
+        decoder_only_train_rgb_path: bool = False,
+        decoder_only_train_geometry_decoders: bool = False,
+        decoder_only_sample_posterior: bool = False,
         temporal_codec_num_downsample_stages: int = 2,
         temporal_decoder_num_upsample_stages: int = 2,
         temporal_codec_use_layer_cache: bool = True,
@@ -129,6 +133,12 @@ class VGGT3DWAMConfig(PretrainedConfig):
         self.video_decoder_latent_residual_blocks = (
             video_decoder_latent_residual_blocks
         )
+        self.decoder_only_diagnostic = decoder_only_diagnostic
+        self.decoder_only_train_rgb_path = decoder_only_train_rgb_path
+        self.decoder_only_train_geometry_decoders = (
+            decoder_only_train_geometry_decoders
+        )
+        self.decoder_only_sample_posterior = decoder_only_sample_posterior
         self.temporal_codec_num_downsample_stages = (
             temporal_codec_num_downsample_stages
         )

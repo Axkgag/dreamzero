@@ -44,6 +44,9 @@ dataloader_persistent_workers: true
 # larger LR than pretrained VGGT aggregation LoRA.
 learning_rate: 5.0e-5
 backbone_learning_rate: 2.0e-5
+rgb_path_learning_rate: 1.0e-6
+metric_decoder_learning_rate: ${learning_rate}
+pointmap_decoder_learning_rate: ${learning_rate}
 weight_decay: 1.0e-2
 warmup_ratio: 0.02
 lr_scheduler_type: cosine_with_min_lr

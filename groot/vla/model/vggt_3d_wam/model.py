@@ -144,6 +144,124 @@ class VGGT3DWAMModel(PreTrainedModel):
         )
         self.global_step = 0
 
+    def configure_decoder_only_diagnostic(self) -> dict[str, int]:
+        """Freeze the tokenizer and select diagnostic decoder parameters.
+
+        This must be called after matching checkpoint initialization so the
+        frozen modules contain the trained weights that produced the latent.
+        """
+        if not self.config.decoder_only_diagnostic:
+            raise RuntimeError(
+                "decoder-only configuration requested while "
+                "decoder_only_diagnostic is disabled"
+            )
+        for parameter in self.parameters():
+            parameter.requires_grad_(False)
+        for parameter in self.video_decoder.parameters():
+            parameter.requires_grad_(True)
+
+        train_rgb_path = bool(
+            getattr(self.config, "decoder_only_train_rgb_path", False)
+        )
+        rgb_encoder = getattr(self.video_encoder, "rgb_encoder", None)
+        if train_rgb_path:
+            if rgb_encoder is None:
+                raise RuntimeError(
+                    "decoder-only RGB-path training requires "
+                    "video_rgb_path_enabled=true"
+                )
+            for parameter in rgb_encoder.parameters():
+                parameter.requires_grad_(True)
+
+        train_geometry_decoders = bool(
+            getattr(
+                self.config,
+                "decoder_only_train_geometry_decoders",
+                False,
+            )
+        )
+        if train_geometry_decoders:
+            for parameter in self.metric_decoder.parameters():
+                parameter.requires_grad_(True)
+            for parameter in self.pointmap_decoder.parameters():
+                parameter.requires_grad_(True)
+
+        decoder_trainable = sum(
+            parameter.numel()
+            for parameter in self.video_decoder.parameters()
+            if parameter.requires_grad
+        )
+        rgb_path_trainable = (
+            sum(parameter.numel() for parameter in rgb_encoder.parameters())
+            if train_rgb_path
+            else 0
+        )
+        metric_decoder_trainable = (
+            sum(
+                parameter.numel()
+                for parameter in self.metric_decoder.parameters()
+            )
+            if train_geometry_decoders
+            else 0
+        )
+        pointmap_decoder_trainable = (
+            sum(
+                parameter.numel()
+                for parameter in self.pointmap_decoder.parameters()
+            )
+            if train_geometry_decoders
+            else 0
+        )
+        trainable = sum(
+            parameter.numel()
+            for parameter in self.parameters()
+            if parameter.requires_grad
+        )
+        total = sum(parameter.numel() for parameter in self.parameters())
+        if trainable == 0:
+            raise RuntimeError("Decoder diagnostic has no trainable parameters")
+        return {
+            "trainable_parameters": trainable,
+            "decoder_trainable_parameters": decoder_trainable,
+            "rgb_path_trainable_parameters": rgb_path_trainable,
+            "metric_decoder_trainable_parameters": (
+                metric_decoder_trainable
+            ),
+            "pointmap_decoder_trainable_parameters": (
+                pointmap_decoder_trainable
+            ),
+            "total_parameters": total,
+        }
+
+    def train(self, mode: bool = True):
+        """Keep every non-selected diagnostic module deterministic."""
+        super().train(mode)
+        if self.config.decoder_only_diagnostic:
+            self.backbone.eval()
+            self.video_encoder.eval()
+            self.metric_encoder.eval()
+            self.metric_decoder.eval()
+            self.pointmap_decoder.eval()
+            if self.lpips_loss is not None:
+                self.lpips_loss.eval()
+            self.video_decoder.train(mode)
+            if bool(
+                getattr(self.config, "decoder_only_train_rgb_path", False)
+            ):
+                rgb_encoder = getattr(self.video_encoder, "rgb_encoder", None)
+                if rgb_encoder is not None:
+                    rgb_encoder.train(mode)
+            if bool(
+                getattr(
+                    self.config,
+                    "decoder_only_train_geometry_decoders",
+                    False,
+                )
+            ):
+                self.metric_decoder.train(mode)
+                self.pointmap_decoder.train(mode)
+        return self
+
     @staticmethod
     def _canonical_video(
         video: torch.Tensor,
@@ -383,7 +501,165 @@ class VGGT3DWAMModel(PreTrainedModel):
             self.config.vggt_checkpoint_path = checkpoint_path
             self.config.init_random = init_random
 
+    def _video_objective(
+        self,
+        reconstructed: torch.Tensor,
+        target: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Compute the shared RGB reconstruction objective and diagnostics."""
+        video_recon_loss = charbonnier_loss(reconstructed, target)
+        video_mse = F.mse_loss(reconstructed.detach(), target)
+        video_psnr = 10.0 * torch.log10(
+            video_mse.new_tensor(4.0) / video_mse.clamp_min(1e-8)
+        )
+        video_ssim_loss = (
+            ssim_loss(reconstructed, target)
+            if self.config.ssim_loss_weight > 0
+            else target.new_zeros(())
+        )
+        video_spatial_gradient_loss = (
+            spatial_gradient_loss(reconstructed, target)
+            if self.config.spatial_gradient_loss_weight > 0
+            else target.new_zeros(())
+        )
+        video_laplacian_loss = (
+            laplacian_loss(reconstructed, target)
+            if self.config.laplacian_loss_weight > 0
+            else target.new_zeros(())
+        )
+        video_temporal_difference_loss = (
+            temporal_difference_loss(reconstructed, target)
+            if self.config.temporal_difference_loss_weight > 0
+            else target.new_zeros(())
+        )
+        video_lpips_loss = (
+            self.lpips_loss(reconstructed, target)
+            if self.lpips_loss is not None
+            else target.new_zeros(())
+        )
+        video_quality_loss = (
+            self.config.video_reconstruction_loss_weight * video_recon_loss
+            + self.config.lpips_loss_weight * video_lpips_loss
+            + self.config.ssim_loss_weight * video_ssim_loss
+            + self.config.spatial_gradient_loss_weight
+            * video_spatial_gradient_loss
+            + self.config.laplacian_loss_weight * video_laplacian_loss
+            + self.config.temporal_difference_loss_weight
+            * video_temporal_difference_loss
+        )
+        return {
+            "video_recon_loss": video_recon_loss,
+            "video_psnr": video_psnr,
+            "video_lpips_loss": video_lpips_loss,
+            "video_ssim_loss": video_ssim_loss,
+            "video_spatial_gradient_loss": video_spatial_gradient_loss,
+            "video_laplacian_loss": video_laplacian_loss,
+            "video_temporal_difference_loss": video_temporal_difference_loss,
+            "video_quality_loss": video_quality_loss,
+        }
+
+    def _decoder_only_forward(
+        self,
+        video: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Optimize RGB reconstruction with selected tokenizer components."""
+        with torch.no_grad():
+            features = self.backbone((video + 1.0) * 0.5)
+
+        train_rgb_path = bool(
+            getattr(self.config, "decoder_only_train_rgb_path", False)
+        )
+        track_rgb_grad = (
+            train_rgb_path and self.training and torch.is_grad_enabled()
+        )
+        grad_context = (
+            torch.enable_grad() if track_rgb_grad else torch.no_grad()
+        )
+        with grad_context:
+            latent, mu, logvar = self._encode_2d_features(
+                features,
+                tuple(video.shape[-2:]),
+                video,
+                sample_posterior=(
+                    self.config.decoder_only_sample_posterior
+                ),
+            )
+        if not track_rgb_grad:
+            latent = latent.detach()
+        kl_2d_loss = -0.5 * (
+            1 + logvar - mu.square() - logvar.exp()
+        ).mean()
+        reconstructed = self.video_decoder(
+            latent,
+            video.shape[1],
+            tuple(video.shape[-2:]),
+        )
+        video_losses = self._video_objective(reconstructed, video)
+        return {
+            "loss": video_losses["video_quality_loss"],
+            **video_losses,
+            # KL is logged for latent monitoring but receives no gradient and
+            # is deliberately excluded from the decoder-only objective.
+            "kl_2d_loss": kl_2d_loss.detach(),
+            "z_2d_video": latent,
+            "reconstructed_video": reconstructed,
+        }
+
+    @torch.no_grad()
+    def pointmap_outputs_for_visualization(
+        self,
+        inputs: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Run the frozen geometry branch only for scheduled visualizations."""
+        video, wan_layout = self._canonical_video(inputs["video"])
+        if wan_layout:
+            raise ValueError("Visualization batches must use [B,T,V,3,H,W]")
+        camera_k = inputs["camera_K"].float()
+        base_from_camera = inputs["T_b0_camera"].float()
+        features = self.backbone((video + 1.0) * 0.5)
+        geometry_tokens, _, _ = self.metric_encoder(
+            self._geometry_features(features),
+            camera_k,
+            base_from_camera,
+            self.backbone.patch_aligned_image_size(tuple(video.shape[-2:])),
+            valid_image_size=tuple(video.shape[-2:]),
+        )
+        decoded_geometry_tokens, decoded_token_grid = self.metric_decoder(
+            geometry_tokens,
+            video.shape[1],
+        )
+        (
+            predicted_pointmap,
+            _,
+            occupancy_logits,
+            ray_sample_valid,
+        ) = self.pointmap_decoder(
+            decoded_token_grid,
+            camera_k,
+            base_from_camera,
+        )
+        return {
+            "z_3d_video": geometry_tokens,
+            "decoded_z_3d_video": decoded_geometry_tokens,
+            "predicted_pointmap_b0": predicted_pointmap,
+            "occupancy_logits": occupancy_logits,
+            "ray_sample_valid": ray_sample_valid,
+        }
+
     def _geometry_weight(self) -> float:
+        if (
+            self.config.decoder_only_diagnostic
+            and getattr(
+                self.config,
+                "decoder_only_train_geometry_decoders",
+                False,
+            )
+        ):
+            # The v4.3 initialization has already completed geometry warmup.
+            return (
+                self.config.pointmap_loss_weight
+                * self.config.geometry_quality_weight
+            )
         warmup = self.config.pointmap_loss_warmup_steps
         quality_weight = self.config.geometry_quality_weight
         if warmup <= 0:
@@ -763,6 +1039,15 @@ class VGGT3DWAMModel(PreTrainedModel):
         video, wan_layout = self._canonical_video(inputs["video"])
         if wan_layout:
             raise ValueError("Training batches must use [B,T,V,3,H,W]")
+        train_geometry_decoders = bool(
+            getattr(
+                self.config,
+                "decoder_only_train_geometry_decoders",
+                False,
+            )
+        )
+        if self.config.decoder_only_diagnostic and not train_geometry_decoders:
+            return self._decoder_only_forward(video)
         camera_k = inputs["camera_K"].float()
         base_from_camera = inputs["T_b0_camera"].float()
         target_pointmap = inputs["pseudo_pointmap_b0"].float()
@@ -788,7 +1073,9 @@ class VGGT3DWAMModel(PreTrainedModel):
             features,
             tuple(video.shape[-2:]),
             masked_video,
-            sample_posterior=self.training,
+            sample_posterior=(
+                self.training and not self.config.decoder_only_diagnostic
+            ),
         )
         geometry_tokens, token_grid, voxel_visible = self.metric_encoder(
             self._geometry_features(features),
@@ -817,47 +1104,8 @@ class VGGT3DWAMModel(PreTrainedModel):
             base_from_camera,
         )
 
-        video_recon_loss = charbonnier_loss(reconstructed, video)
-        video_mse = F.mse_loss(reconstructed.detach(), video)
-        video_psnr = 10.0 * torch.log10(
-            video_mse.new_tensor(4.0) / video_mse.clamp_min(1e-8)
-        )
-        video_ssim_loss = (
-            ssim_loss(reconstructed, video)
-            if self.config.ssim_loss_weight > 0
-            else video.new_zeros(())
-        )
-        video_spatial_gradient_loss = (
-            spatial_gradient_loss(reconstructed, video)
-            if self.config.spatial_gradient_loss_weight > 0
-            else video.new_zeros(())
-        )
-        video_laplacian_loss = (
-            laplacian_loss(reconstructed, video)
-            if self.config.laplacian_loss_weight > 0
-            else video.new_zeros(())
-        )
-        video_temporal_difference_loss = (
-            temporal_difference_loss(reconstructed, video)
-            if self.config.temporal_difference_loss_weight > 0
-            else video.new_zeros(())
-        )
-        video_lpips_loss = (
-            self.lpips_loss(reconstructed, video)
-            if self.lpips_loss is not None
-            else video.new_zeros(())
-        )
-        video_quality_loss = (
-            self.config.video_reconstruction_loss_weight
-            * video_recon_loss
-            + self.config.lpips_loss_weight * video_lpips_loss
-            + self.config.ssim_loss_weight * video_ssim_loss
-            + self.config.spatial_gradient_loss_weight
-            * video_spatial_gradient_loss
-            + self.config.laplacian_loss_weight * video_laplacian_loss
-            + self.config.temporal_difference_loss_weight
-            * video_temporal_difference_loss
-        )
+        video_losses = self._video_objective(reconstructed, video)
+        video_quality_loss = video_losses["video_quality_loss"]
         kl_2d_loss = -0.5 * (1 + logvar - mu.square() - logvar.exp()).mean()
         (
             pointmap_loss,
@@ -943,21 +1191,19 @@ class VGGT3DWAMModel(PreTrainedModel):
             + self.config.depth_gradient_loss_weight * depth_gradient_loss
         )
         weighted_geometry_loss = geometry_weight * geometry_objective_loss
+        kl_weight = (
+            0.0
+            if self.config.decoder_only_diagnostic
+            else self.config.beta_2d
+        )
         total_loss = (
             video_quality_loss
-            + self.config.beta_2d * kl_2d_loss
+            + kl_weight * kl_2d_loss
             + weighted_geometry_loss
         )
         outputs = {
             "loss": total_loss,
-            "video_recon_loss": video_recon_loss,
-            "video_psnr": video_psnr,
-            "video_lpips_loss": video_lpips_loss,
-            "video_ssim_loss": video_ssim_loss,
-            "video_spatial_gradient_loss": video_spatial_gradient_loss,
-            "video_laplacian_loss": video_laplacian_loss,
-            "video_temporal_difference_loss": video_temporal_difference_loss,
-            "video_quality_loss": video_quality_loss,
+            **video_losses,
             "kl_2d_loss": kl_2d_loss,
             "pointmap_loss": pointmap_loss,
             "ray_surface_loss": ray_surface_loss,
