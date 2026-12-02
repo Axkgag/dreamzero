@@ -231,12 +231,19 @@ class MobileBlockPlanDataCollator(DefaultDataCollator):
                 raise ValueError(
                     f"{key}: expected {shape}, got {tuple(batch[key].shape)}"
                 )
-        expected_action = (blocks * packed_width, self.manipulator_action_dim)
-        if tuple(batch["action"].shape[1:]) != expected_action:
-            raise ValueError(
-                f"Expected packed action [B,{expected_action[0]},"
-                f"{expected_action[1]}], got {batch['action'].shape}"
-            )
+        # eval/get_action 只需要 RGB、当前 state 和计划 offsets，不应把未来 GT
+        # action 伪装成推理输入。训练 batch 则必须同时包含 action/action_mask。
+        has_action = "action" in batch
+        has_action_mask = "action_mask" in batch
+        if has_action != has_action_mask:
+            raise ValueError("action 与 action_mask 必须同时存在或同时省略")
+        if has_action:
+            expected_action = (blocks * packed_width, self.manipulator_action_dim)
+            if tuple(batch["action"].shape[1:]) != expected_action:
+                raise ValueError(
+                    f"Expected packed action [B,{expected_action[0]},"
+                    f"{expected_action[1]}], got {batch['action'].shape}"
+                )
         expected_state = (blocks, self.max_state_dim)
         if tuple(batch["state"].shape[1:]) != expected_state:
             raise ValueError(

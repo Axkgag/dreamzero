@@ -244,13 +244,18 @@ class VLA(PreTrainedModel):
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
 
+        # 低显存推理会把冻结的 T5 挂回 CPU，并将真正的计算设备记录在
+        # action_head._device。此时 self.device 会被首个 CPU 参数误导，不能
+        # 再作为输入设备，否则 text/mask 会在前向前被错误搬回 CPU。
+        compute_device = getattr(self.action_head, "_device", self.device)
+
         def to_device_with_maybe_dtype(x):
             # Only cast to self.compute_dtype if the tensor is floating
             if torch.is_floating_point(x):
-                return x.to(self.device, dtype=self.action_head.dtype)
+                return x.to(compute_device, dtype=self.action_head.dtype)
             else:
                 # Keep original dtype
-                return x.to(self.device)
+                return x.to(compute_device)
 
         backbone_inputs = tree.map_structure(to_device_with_maybe_dtype, backbone_inputs)
         action_inputs = tree.map_structure(to_device_with_maybe_dtype, action_inputs)

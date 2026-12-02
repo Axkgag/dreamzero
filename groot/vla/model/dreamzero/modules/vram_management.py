@@ -47,6 +47,28 @@ class AutoWrappedModule(AutoTorchModule):
         self.state = 0
 
     def forward(self, *args, **kwargs):
+        computation_device = torch.device(self.computation_device)
+        if computation_device.type == "cuda" and computation_device.index is None:
+            # torch.device("cuda") 与参数实际报告的 cuda:0 比较可能不相等，
+            # 先绑定当前 rank 的逻辑卡，避免误判后深拷贝一份大型 embedding。
+            computation_device = torch.device("cuda", torch.cuda.current_device())
+
+        def move_tensor_inputs(value):
+            """让包装模块的全部张量输入与当前计算设备保持一致。"""
+            if isinstance(value, torch.Tensor):
+                return value.to(device=computation_device, non_blocking=True)
+            if isinstance(value, tuple):
+                return tuple(move_tensor_inputs(item) for item in value)
+            if isinstance(value, list):
+                return [move_tensor_inputs(item) for item in value]
+            if isinstance(value, dict):
+                return {
+                    key: move_tensor_inputs(item) for key, item in value.items()
+                }
+            return value
+
+        args = move_tensor_inputs(args)
+        kwargs = move_tensor_inputs(kwargs)
         if self.state == 2:
             module = self.module
         else:
@@ -57,6 +79,13 @@ class AutoWrappedModule(AutoTorchModule):
                 module = self.module
             else:
                 module = copy.deepcopy(self.module).to(dtype=self.computation_dtype, device=self.computation_device)
+        # 父模块递归搬运后，缓存状态可能与底层参数的真实设备不同。
+        # 调用前检查全部 parameter/buffer，避免 state=2 但部分权重仍在 CPU。
+        tensors = tuple(module.parameters()) + tuple(module.buffers())
+        if any(tensor.device != computation_device for tensor in tensors):
+            module = copy.deepcopy(self.module).to(
+                dtype=self.computation_dtype, device=computation_device
+            )
         return module(*args, **kwargs)
     
 

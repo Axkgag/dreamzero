@@ -197,6 +197,10 @@ class WANPolicyHead(ActionHead):
         self.clip_feas = None
         self.ys = None
         self.current_start_frame = 0
+        # Online robot inference can opt into a continuous temporal KV cache.
+        # Attention blocks already truncate KV tensors to the local window;
+        # this flag only disables the legacy reset at that same boundary.
+        self.continuous_kv_cache = False
         self.language = None
 
         self.ip_rank = 0
@@ -1146,7 +1150,10 @@ class WANPolicyHead(ActionHead):
         elif videos.shape[2] == 1:
             print("videos.shape[2] == 1, reset current_start_frame to 0")
             self.current_start_frame = 0
-        elif self.current_start_frame >= self.model.local_attn_size:
+        elif (
+            self.current_start_frame >= self.model.local_attn_size
+            and not self.continuous_kv_cache
+        ):
             print("current_start_frame >= local_attn_size, reset current_start_frame to 0")
             self.current_start_frame = 0
 
