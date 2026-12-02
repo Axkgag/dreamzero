@@ -47,6 +47,25 @@ class AutoWrappedModule(AutoTorchModule):
         self.state = 0
 
     def forward(self, *args, **kwargs):
+        target_device = torch.device(self.computation_device)
+        if target_device.type == "cuda" and target_device.index is None:
+            target_device = torch.device("cuda", torch.cuda.current_device())
+        # nn.Embedding 的索引必须与 weight 位于同一设备。显式调用 functional
+        # 接口可避免包装模块在模型并行初始化后仍引用 CPU Parameter 的情况。
+        if isinstance(self.module, torch.nn.Embedding):
+            ids = args[0].to(device=target_device)
+            weight = self.module.weight.to(
+                device=target_device, dtype=self.computation_dtype
+            )
+            return torch.nn.functional.embedding(
+                ids,
+                weight,
+                self.module.padding_idx,
+                self.module.max_norm,
+                self.module.norm_type,
+                self.module.scale_grad_by_freq,
+                self.module.sparse,
+            )
         if self.state == 2:
             module = self.module
         else:
@@ -57,6 +76,15 @@ class AutoWrappedModule(AutoTorchModule):
                 module = self.module
             else:
                 module = copy.deepcopy(self.module).to(dtype=self.computation_dtype, device=self.computation_device)
+        # ``state`` 记录的是 offload 策略，不一定等于参数此刻的真实设备。
+        # 例如模型并行初始化或一次 onload/offload 切换后，state 可能仍为 2，
+        # 但 Embedding/T5Norm 的权重已经回到 CPU。这里以参数的实际设备为准，
+        # 避免 CUDA token/hidden state 与 CPU 权重混用。
+        parameter = next(module.parameters(), None)
+        if parameter is not None and parameter.device != target_device:
+            module = copy.deepcopy(self.module).to(
+                dtype=self.computation_dtype, device=target_device
+            )
         return module(*args, **kwargs)
     
 

@@ -61,11 +61,13 @@ class WebsocketPolicyServer:
         server_config: PolicyServerConfig,
         host: str = "0.0.0.0",
         port: int = 8000,
+        ready_message: str | None = None,
     ) -> None:
         self._policy = policy
         self._server_config = server_config
         self._host = host
         self._port = port
+        self._ready_message = ready_message
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
@@ -79,6 +81,8 @@ class WebsocketPolicyServer:
             compression=None,
             max_size=None,
         ) as server:
+            if self._ready_message is not None:
+                print(self._ready_message, flush=True)
             await server.serve_forever()
 
     async def _handler(self, websocket: websockets.asyncio.server.ServerConnection):
@@ -119,12 +123,11 @@ if __name__ == "__main__":
     class DummyPolicy(BasePolicy):
         def infer(self, obs):
             return np.zeros((1, 8), dtype=np.float32)
-        
+
         def reset(self, reset_info):
             pass
-    
+
     logging.basicConfig(level=logging.INFO)
     policy = DummyPolicy()
     server = WebsocketPolicyServer(policy, PolicyServerConfig())
     server.serve_forever()
-        

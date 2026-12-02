@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import gc
 import hashlib
 import json
@@ -257,7 +258,10 @@ def initialize_distributed() -> tuple[torch.device, DeviceMesh | None, int, int]
     if world_size > 1:
         if world_size != 2:
             raise ValueError("DreamZero inference parallelism currently supports 1 or 2 GPUs")
-        dist.init_process_group("nccl")
+        # 5B 模型在低显存模式下各 rank 的 LoRA merge/CPU offload 初始化耗时
+        # 可能相差十分钟以上；默认 600 秒会让先完成的 rank 在首次 collective
+        # 中误判另一 rank 已失联。
+        dist.init_process_group("nccl", timeout=datetime.timedelta(minutes=30))
         mesh = init_device_mesh(
             "cuda",
             mesh_shape=(world_size,),

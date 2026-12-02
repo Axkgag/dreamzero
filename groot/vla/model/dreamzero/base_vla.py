@@ -243,14 +243,17 @@ class VLA(PreTrainedModel):
         self.validate_inputs(inputs)
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
+        # CPU-offload 模式下 ``self.device`` 会由第一个参数推断；第一个参数可能
+        # 属于留在 CPU 的 T5，不能代表 DiT 的实际计算设备。
+        target_device = getattr(self.action_head, "_device", self.device)
 
         def to_device_with_maybe_dtype(x):
             # Only cast to self.compute_dtype if the tensor is floating
             if torch.is_floating_point(x):
-                return x.to(self.device, dtype=self.action_head.dtype)
+                return x.to(target_device, dtype=self.action_head.dtype)
             else:
                 # Keep original dtype
-                return x.to(self.device)
+                return x.to(target_device)
 
         backbone_inputs = tree.map_structure(to_device_with_maybe_dtype, backbone_inputs)
         action_inputs = tree.map_structure(to_device_with_maybe_dtype, action_inputs)

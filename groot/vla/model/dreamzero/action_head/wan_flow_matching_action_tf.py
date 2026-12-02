@@ -540,7 +540,11 @@ class WANPolicyHead(ActionHead):
         return image
 
     def encode_prompt(self, input_ids, attention_mask):
-        seq_lens = attention_mask.gt(0).sum(dim=1).long()
+        # tokenizer/collator 可能让 attention_mask 留在 CPU，而低显存 T5 的
+        # embedding 和逐层计算位于当前模型并行 rank 的 GPU；两者必须同步搬运。
+        input_ids = input_ids.to(self._device)
+        attention_mask = attention_mask.to(self._device)
+        seq_lens = attention_mask.gt(0).sum(dim=1).long().cpu()
         prompt_emb = self.text_encoder(input_ids, attention_mask)
         prompt_emb = prompt_emb.clone().to(dtype=torch.bfloat16)
         for i, v in enumerate(seq_lens):
