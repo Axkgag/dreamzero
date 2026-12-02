@@ -31,7 +31,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from hydra.utils import instantiate
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf.errors import MissingMandatoryValue
 from safetensors.torch import load_file
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from transformers import set_seed
@@ -322,6 +323,94 @@ def resolve_optional_checkpoint(value: Any) -> Path | None:
     return Path(text).expanduser()
 
 
+def remap_saved_checkpoint_paths(cfg: DictConfig) -> None:
+    """把训练机保存在 conf.yaml 中的绝对路径映射到部署机。
+
+    训练 checkpoint 仍保持只读，不直接改写其中的 ``conf.yaml``。只有设置了
+    对应环境变量才启用映射，而且目标必须真实存在；这样不会因路径失效而静默
+    回退到 Hugging Face 下载，也不会继续访问训练机的数据集路径。
+    """
+    replacements: list[tuple[Path, Path]] = []
+
+    checkpoint_target_value = os.environ.get("DREAMZERO_CHECKPOINTS_ROOT")
+    if checkpoint_target_value:
+        checkpoint_target = Path(checkpoint_target_value).expanduser().resolve()
+        if not checkpoint_target.is_dir():
+            raise FileNotFoundError(
+                "DREAMZERO_CHECKPOINTS_ROOT 不存在或不是目录: "
+                f"{checkpoint_target}"
+            )
+        replacements.append(
+            (Path("/mnt/yihao/codes/checkpoints"), checkpoint_target)
+        )
+
+    dataset_target_value = os.environ.get("DREAMZERO_MOBILEMANIBENCH_ROOT")
+    if dataset_target_value:
+        dataset_target = Path(dataset_target_value).expanduser().resolve()
+        if not dataset_target.is_dir():
+            raise FileNotFoundError(
+                "DREAMZERO_MOBILEMANIBENCH_ROOT 不存在或不是目录: "
+                f"{dataset_target}"
+            )
+        saved_dataset_root = cfg.get("mobilemanibench_data_root")
+        if saved_dataset_root:
+            replacements.append((Path(str(saved_dataset_root)), dataset_target))
+
+    if not replacements:
+        return
+
+    remapped: set[tuple[str, str]] = set()
+    missing: set[tuple[str, str]] = set()
+
+    def rewrite(node: Any) -> None:
+        if isinstance(node, DictConfig):
+            keys = list(node.keys())
+            for key in keys:
+                try:
+                    value = node[key]
+                except MissingMandatoryValue:
+                    # 训练配置中可能保留 ``trainer.model: ???`` 等仅在训练入口
+                    # 注入的占位项；在线推理既不使用，也不应尝试解析它们。
+                    continue
+                if isinstance(value, (DictConfig, ListConfig)):
+                    rewrite(value)
+                elif isinstance(value, str):
+                    replace_value(node, key, value)
+        elif isinstance(node, ListConfig):
+            for index in range(len(node)):
+                value = node[index]
+                if isinstance(value, (DictConfig, ListConfig)):
+                    rewrite(value)
+                elif isinstance(value, str):
+                    replace_value(node, index, value)
+
+    def replace_value(node: Any, key: Any, value: str) -> None:
+        for source_root, target_root in replacements:
+            try:
+                relative = Path(value).relative_to(source_root)
+            except ValueError:
+                continue
+            candidate = target_root / relative
+            if candidate.exists():
+                node[key] = str(candidate)
+                remapped.add((value, str(candidate)))
+            else:
+                missing.add((value, str(candidate)))
+            return
+
+    rewrite(cfg)
+    if missing:
+        details = "\n".join(
+            f"  saved={saved}\n  expected={expected}"
+            for saved, expected in sorted(missing)
+        )
+        raise FileNotFoundError(
+            "checkpoint 配置引用的文件在部署路径下不存在:\n" + details
+        )
+    for saved, resolved in sorted(remapped):
+        print(f"[weights] remap: {saved} -> {resolved}", flush=True)
+
+
 def load_model(
     checkpoint: Path,
     device: torch.device,
@@ -334,6 +423,7 @@ def load_model(
     if not config_path.is_file():
         raise FileNotFoundError(config_path)
     cfg = OmegaConf.load(config_path)
+    remap_saved_checkpoint_paths(cfg)
     training_seed = cfg.get("seed")
     if training_seed is None and cfg.get("training_args") is not None:
         training_seed = cfg.training_args.get("seed")
@@ -403,7 +493,25 @@ def load_model(
             f"--num-inference-steps must be in [1,{len(action_head.dit_step_mask)}]"
         )
 
-    model.to(device=device, dtype=torch.bfloat16)
+    low_vram = os.environ.get("DREAMZERO_LOW_VRAM", "0").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if low_vram:
+        if mesh is not None:
+            raise ValueError("DREAMZERO_LOW_VRAM 当前仅支持单卡推理")
+        # 先在 CPU 上统一转为 bf16，再启用 action head 已有的 T5 分层卸载。
+        # 不能先执行 model.to(cuda)，否则 24 GiB 卡会在卸载生效前 OOM。
+        model.to(device="cpu", dtype=torch.bfloat16)
+        action_head.enable_vram_management()
+        print(
+            "[memory] low-VRAM mode enabled: T5 stays on CPU and is "
+            "streamed layer by layer",
+            flush=True,
+        )
+    else:
+        model.to(device=device, dtype=torch.bfloat16)
     model.post_initialize()
     if mesh is not None:
         model.parallelize(device_mesh=mesh)

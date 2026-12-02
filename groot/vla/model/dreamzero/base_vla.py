@@ -243,14 +243,19 @@ class VLA(PreTrainedModel):
         self.validate_inputs(inputs)
         backbone_inputs = self.backbone.prepare_input(inputs)
         action_inputs = self.action_head.prepare_input(inputs)
+        # ``PreTrainedModel.device`` follows the first parameter. In low-VRAM
+        # inference that parameter belongs to the CPU-offloaded T5, while the
+        # action head still computes on CUDA. Use the action head's explicit
+        # compute device so token IDs, images, state, and DiT inputs stay aligned.
+        compute_device = getattr(self.action_head, "_device", self.device)
 
         def to_device_with_maybe_dtype(x):
             # Only cast to self.compute_dtype if the tensor is floating
             if torch.is_floating_point(x):
-                return x.to(self.device, dtype=self.action_head.dtype)
+                return x.to(compute_device, dtype=self.action_head.dtype)
             else:
                 # Keep original dtype
-                return x.to(self.device)
+                return x.to(compute_device)
 
         backbone_inputs = tree.map_structure(to_device_with_maybe_dtype, backbone_inputs)
         action_inputs = tree.map_structure(to_device_with_maybe_dtype, action_inputs)

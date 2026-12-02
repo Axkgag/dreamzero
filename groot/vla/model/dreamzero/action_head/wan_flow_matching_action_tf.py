@@ -1614,9 +1614,16 @@ class WANPolicyHead(ActionHead):
 
     def post_initialize(self):
         # Move models to the cuda device and set the dtype to bfloat16.
-        print("Moving models to the cuda device and setting the dtype to bfloat16.")
+        print("Moving inference models to the cuda device and setting the dtype to bfloat16.")
         self.model.to(device=self._device, dtype=torch.bfloat16)
-        self.text_encoder.to(device=self._device, dtype=torch.bfloat16)
+        if self.cpu_offload:
+            # enable_vram_management() wraps T5 layers so each layer is copied to
+            # CUDA only for its forward pass. Keeping the wrapped source weights on
+            # CPU saves enough memory for Wan2.2 5B inference on a 24 GiB GPU.
+            self.text_encoder.to(device="cpu", dtype=torch.bfloat16)
+            print("Keeping the T5 text encoder on CPU (low-VRAM mode).")
+        else:
+            self.text_encoder.to(device=self._device, dtype=torch.bfloat16)
         self.image_encoder.to(device=self._device, dtype=torch.bfloat16)
         self.vae.to(device=self._device, dtype=torch.bfloat16)
         import os
@@ -1626,11 +1633,21 @@ class WANPolicyHead(ActionHead):
         # Torch compile the modules. Skip _forward_blocks: Dynamo with fullgraph can fail on
         # shape variation (e.g. x [1,50,C] vs e [1,200,C]); the block aligns e to x at runtime.
         if not ENABLE_TENSORRT:
-            print("Torch compiling the TextEncoder, ImageEncoder, and VAE modules (Wan _forward_blocks not compiled).")
-
-            self.text_encoder.forward = torch.compile(
-                mode="reduce-overhead", fullgraph=True, dynamic=False,
-            )(self.text_encoder.forward)
+            if self.cpu_offload:
+                # T5 的低显存包装器在 forward 中按层 deepcopy/onload。TorchDynamo
+                # 无法把这种动态设备迁移捕获进 fullgraph，因此必须保留 eager。
+                print(
+                    "Keeping the CPU-offloaded TextEncoder in eager mode; "
+                    "compiling ImageEncoder and VAE only."
+                )
+            else:
+                print(
+                    "Torch compiling the TextEncoder, ImageEncoder, and VAE "
+                    "modules (Wan _forward_blocks not compiled)."
+                )
+                self.text_encoder.forward = torch.compile(
+                    mode="reduce-overhead", fullgraph=True, dynamic=False,
+                )(self.text_encoder.forward)
 
             self.image_encoder.model.visual.forward = torch.compile(
                 mode="reduce-overhead", fullgraph=True, dynamic=False,
